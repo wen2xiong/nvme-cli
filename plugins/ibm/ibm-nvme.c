@@ -262,7 +262,7 @@ static int get_ibm_addi_smart_log(int argc, char **argv, struct command *cmd, st
 }
 
 #pragma pack(push, 1)
-struct nvme_ibm_vpd_log {
+struct nvme_ibm_vpd {
 	char version[4];
 	char description[40];
 	char masterpn[12];
@@ -286,15 +286,26 @@ struct nvme_ibm_vpd_log {
 	char ioqs[4];
 	char mediatype[2];
 	char mfgsn[20];
-	char firmware[8];
-	char pad[4];
+	union {
+		struct {
+			char resv1[21];
+			char loc_type[2];
+			char resv2[38];
+			char checksum[4];
+		} mi;
+		struct {
+			char firmware[8];
+			char pad[4];
+		} ibm;
+	};
 };
 #pragma pack(pop)
 
 #define MEDIATYPE   3
-static void show_ibm_vpd_log(struct nvme_ibm_vpd_log *vpd, const char *devname)
+static void show_ibm_vpd(struct nvme_ibm_vpd *vpd,
+			 const char *devname, int mi)
 {
-	struct nvme_ibm_vpd_log vpdlog;
+	struct nvme_ibm_vpd vpdlog;
 	char *mediatype[MEDIATYPE][2] = {
 		{ "00", "NAND TLC" },
 		{ "01", "3DXP" },
@@ -345,24 +356,81 @@ static void show_ibm_vpd_log(struct nvme_ibm_vpd_log *vpd, const char *devname)
 				(int)sizeof(vpdlog.mediatype), vpd->mediatype);
 	}
 
-	printf("Manufacturer Serial Number	: %.*s\n", (int) sizeof(vpdlog.mfgsn), vpd->mfgsn);
-	printf("Firmware version		: %.*s\n", (int) sizeof(vpdlog.firmware),
-			vpd->firmware);
+	printf("Manufacturer Serial Number	: %.*s\n",
+	       (int) sizeof(vpdlog.mfgsn), vpd->mfgsn);
+
+	if (mi == 1)
+		printf("Loc and Type			: %.*s\n",
+		       (int) sizeof(vpdlog.mi.loc_type),
+		       vpd->mi.loc_type);
+	else
+		printf("Firmware version		: %.*s\n",
+		       (int) sizeof(vpdlog.ibm.firmware),
+		       vpd->ibm.firmware);
+}
+
+#define MI_VPD_OPCODE_READ  0x1e
+#define MI_VPD_CDW10        0x0000804
+#define MI_VPD_CDW11_READ   0x00000005
+#define MI_VPD_CDW12        0x00000000
+#define MI_VPD_CDW13        0x00000100
+
+struct config {
+	int   raw_binary;
+	};
+
+/* Read IBM MI VPD using admin passthru command */
+static int get_ibm_mi_vpd_read(struct nvme_transport_handle *hdl,
+			       struct config cfg)
+{
+	struct nvme_ibm_vpd vpd_data;
+	struct nvme_passthru_cmd cmd_vpd;
+	int err;
+
+	/* Initialize VPD buffer */
+	memset(&vpd_data, 0, sizeof(vpd_data));
+
+	/* Construct admin passthru command for MI VPD read */
+	memset(&cmd_vpd, 0, sizeof(cmd_vpd));
+	cmd_vpd.opcode = MI_VPD_OPCODE_READ;
+	cmd_vpd.nsid = 0;
+	cmd_vpd.addr = (__u64)(uintptr_t)&vpd_data;
+	cmd_vpd.data_len = sizeof(vpd_data);
+	cmd_vpd.cdw10 = MI_VPD_CDW10;
+	cmd_vpd.cdw11 = MI_VPD_CDW11_READ;
+	cmd_vpd.cdw12 = MI_VPD_CDW12;
+	cmd_vpd.cdw13 = MI_VPD_CDW13;
+
+	/* Execute admin passthru command */
+	err = nvme_submit_admin_passthru(hdl, &cmd_vpd);
+	if (err < 0) {
+		nvme_show_error("MI VPD read: %s\n", nvme_strerror(errno));
+		return err;
+	} else if (err > 0) {
+		nvme_show_status(err);
+		return err;
+	}
+
+	/* Display or output data */
+	if (!cfg.raw_binary) {
+		show_ibm_vpd(&vpd_data,
+			     nvme_transport_handle_get_name(hdl), 1);
+	} else {
+		d_raw((unsigned char *)&vpd_data, sizeof(vpd_data));
+	}
+
+	return 0;
 }
 
 static int get_ibm_vpd_log(int argc, char **argv, struct command *cmd, struct plugin *plugin)
 {
 	_cleanup_nvme_global_ctx_ struct nvme_global_ctx *ctx = NULL;
 	_cleanup_nvme_transport_handle_ struct nvme_transport_handle *hdl = NULL;
-	struct nvme_ibm_vpd_log vpd_log;
+	struct nvme_ibm_vpd vpd_data;
 	int err;
 
 	const char *desc = "Get IBM vendor specific VPD log";
 	const char *raw = "dump output in binary format";
-
-	struct config {
-		int   raw_binary;
-	};
 
 	struct config cfg = {
 		.raw_binary = 0,
@@ -375,18 +443,20 @@ static int get_ibm_vpd_log(int argc, char **argv, struct command *cmd, struct pl
 	if (err < 0)
 		return err;
 
-	bzero(&vpd_log, sizeof(vpd_log));
-	err = nvme_get_log_simple(hdl, 0xf1, &vpd_log, sizeof(vpd_log));
+	bzero(&vpd_data, sizeof(vpd_data));
+	err = nvme_get_log_simple(hdl, 0xf1, &vpd_data, sizeof(vpd_data));
 
 	if (!err) {
 		if (!cfg.raw_binary)
-			show_ibm_vpd_log(&vpd_log,
-				nvme_transport_handle_get_name(hdl));
+			show_ibm_vpd(&vpd_data,
+				     nvme_transport_handle_get_name(hdl), 0);
 		else
-			d_raw((unsigned char *)&vpd_log, sizeof(vpd_log));
-	} else if (err > 0)
-		nvme_show_status(err);
-	else
+			d_raw((unsigned char *)&vpd_data, sizeof(vpd_data));
+	} else if (err > 0) {
+		err = get_ibm_mi_vpd_read(hdl, cfg);
+		if (err > 0)
+			nvme_show_status(err);
+	} else
 		nvme_show_error("ibm vpd log: %s\n", nvme_strerror(errno));
 
 	return err;
